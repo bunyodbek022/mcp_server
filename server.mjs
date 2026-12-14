@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
@@ -5,19 +6,20 @@ import * as z from "zod/v4";
 import AdmZip from "adm-zip";
 import { extractText } from "unpdf";
 
+if (existsSync(".env")) process.loadEnvFile?.(".env");
+
 const API = "https://erp.api.najottalim.uz/api/staff";
 const GROUP_IDS = [2192, 2198];
 const {
-    NAJOT_LOGIN,
-    NAJOT_PASSWORD,
-    FCM_TOKEN,
+    TOKEN,
+    REFRESH_TOKEN,
     MCP_SECRET,
     FILE_BASE = "https://erp.api.najottalim.uz/",
     PORT = 3000,
 } = process.env;
 
-if (!NAJOT_LOGIN || !NAJOT_PASSWORD)
-    throw new Error("NAJOT_LOGIN / NAJOT_PASSWORD yo'q");
+if (!TOKEN && !REFRESH_TOKEN)
+    throw new Error("TOKEN yoki REFRESH_TOKEN yo'q");
 if (!MCP_SECRET || MCP_SECRET.length < 20)
     throw new Error("MCP_SECRET kamida 20 belgi bo'lsin");
 
@@ -29,8 +31,10 @@ const BASE_HEADERS = {
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36",
 };
 
-// --- Login: token 24 soatda eskiradi, shuning uchun o'zi yangilaydi ---
-let token;
+// --- Auth: accessToken eskirsa REFRESH_TOKEN orqali yangilaydi ---
+let token = TOKEN;
+let refreshToken = REFRESH_TOKEN;
+let loginPromise = null;
 
 function findJwt(value) {
     if (typeof value === "string")
@@ -43,19 +47,31 @@ function findJwt(value) {
 }
 
 async function login() {
-    const res = await fetch(`${API}/auth/sign-in`, {
-        method: "POST",
-        headers: { ...BASE_HEADERS, "Content-Type": "application/json" },
-        body: JSON.stringify({
-            login: NAJOT_LOGIN,
-            password: NAJOT_PASSWORD,
-            fcmToken: FCM_TOKEN ?? "",
-        }),
-    });
-    if (!res.ok)
-        throw new Error(`Login xatosi: ${res.status} ${await res.text()}`);
-    token = findJwt(await res.json());
-    if (!token) throw new Error("Login javobida token topilmadi");
+    if (!refreshToken)
+        throw new Error("Token eskirgan va REFRESH_TOKEN berilmagan");
+    if (!loginPromise) {
+        loginPromise = (async () => {
+            const res = await fetch(`${API}/auth/refresh-token`, {
+                method: "GET",
+                headers: {
+                    ...BASE_HEADERS,
+                    Authorization: `Bearer ${refreshToken}`,
+                },
+            });
+            if (!res.ok)
+                throw new Error(
+                    `Refresh xatosi: ${res.status} ${await res.text()}`,
+                );
+            const json = await res.json();
+            token = json?.data?.accessToken ?? findJwt(json);
+            if (json?.data?.refreshToken)
+                refreshToken = json.data.refreshToken;
+            if (!token) throw new Error("Refresh javobida accessToken topilmadi");
+        })().finally(() => {
+            loginPromise = null;
+        });
+    }
+    return loginPromise;
 }
 
 async function api(path, body, retry = true) {
@@ -78,60 +94,97 @@ async function api(path, body, retry = true) {
 }
 
 // --- Fayllar ---
-async function download(file) {
+async function download(file, retry = true) {
+    if (!file) throw new Error("Fayl manzili bo'sh");
     const url = new URL(file, FILE_BASE);
-    if (!token) await login();
     const own = url.hostname.endsWith("najottalim.uz");
+    if (own && !token) await login();
     const res = await fetch(
         url,
         own
             ? { headers: { ...BASE_HEADERS, Authorization: `Bearer ${token}` } }
             : {},
     );
+    if (own && [401, 417].includes(res.status) && retry) {
+        token = null;
+        return download(file, false);
+    }
     if (!res.ok) throw new Error(`Fayl yuklanmadi: ${res.status} ${url}`);
-    if (res.headers.get("content-type")?.includes("text/html")) {
+    if (res.headers.get("content-type")?.toLowerCase().includes("text/html")) {
         throw new Error(`Fayl o'rniga HTML keldi, FILE_BASE noto'g'ri: ${url}`);
     }
     return Buffer.from(await res.arrayBuffer());
 }
 
-function zipCode(buf) {
-    return new AdmZip(buf)
-        .getEntries()
-        .filter((e) => !e.isDirectory && /\.(js|mjs|ts)$/.test(e.entryName))
-        .filter((e) => !/node_modules|__MACOSX/.test(e.entryName))
-        .map(
-            (e) => `\n// FAYL: ${e.entryName}\n${e.getData().toString("utf8")}`,
-        )
-        .join("");
+function zipCode(buf, label = "Arxiv") {
+    try {
+        return new AdmZip(buf)
+            .getEntries()
+            .filter(
+                (e) =>
+                    !e.isDirectory &&
+                    /\.(js|mjs|cjs|jsx|ts|tsx)$/i.test(e.entryName),
+            )
+            .filter((e) => !/node_modules|__MACOSX/.test(e.entryName))
+            .map(
+                (e) =>
+                    `\n// FAYL: ${e.entryName}\n${e.getData().toString("utf8")}`,
+            )
+            .join("");
+    } catch (err) {
+        return `\n(${label} ochilmadi: ${err.message})`;
+    }
 }
 
 async function fileText(a) {
-    const buf = await download(a.url);
-    if (/\.zip$/i.test(a.origName)) return zipCode(buf);
-    if (/\.pdf$/i.test(a.origName)) {
-        const { text } = await extractText(new Uint8Array(buf), {
-            mergePages: true,
-        });
-        return `\n${text}`;
+    if (!a?.url) return "";
+    const name = a.origName ?? "fayl";
+    let buf;
+    try {
+        buf = await download(a.url);
+    } catch (err) {
+        return `\n(${name} yuklanmadi: ${err.message})`;
     }
-    if (/\.(js|mjs|ts|md|txt)$/i.test(a.origName))
-        return `\n// FAYL: ${a.origName}\n${buf.toString("utf8")}`;
-    return `\n(${a.origName} o'qilmadi, qo'lda tekshiring)`;
+    if (/\.zip$/i.test(name)) return zipCode(buf, name);
+    if (/\.pdf$/i.test(name)) {
+        try {
+            const { text } = await extractText(new Uint8Array(buf), {
+                mergePages: true,
+            });
+            return `\n${text}`;
+        } catch (err) {
+            return `\n(${name} PDF o'qilmadi: ${err.message})`;
+        }
+    }
+    if (/\.(js|mjs|cjs|jsx|ts|tsx|md|txt)$/i.test(name))
+        return `\n// FAYL: ${name}\n${buf.toString("utf8")}`;
+    return `\n(${name} o'qilmadi, qo'lda tekshiring)`;
 }
 
 async function githubCode(message) {
-    const m = message?.match(/github\.com\/([\w.-]+)\/([\w.-]+)/);
-    if (!m) return "";
-    const repo = m[2].replace(/\.git$/, "");
-    const res = await fetch(
-        `https://api.github.com/repos/${m[1]}/${repo}/zipball`,
-        {
-            headers: { "User-Agent": "najot-mcp" },
-        },
-    );
-    if (!res.ok) return `\n(GitHub repo ochilmadi: ${res.status})`;
-    return zipCode(Buffer.from(await res.arrayBuffer()));
+    const matches = [
+        ...(message ?? "").matchAll(/github\.com\/([\w.-]+)\/([\w.-]+)/g),
+    ];
+    if (!matches.length) return "";
+    const seen = new Set();
+    let out = "";
+    for (const m of matches) {
+        const owner = m[1];
+        const repo = m[2].replace(/\.git$/i, "").replace(/\.+$/, "");
+        const key = `${owner}/${repo}`;
+        if (!repo || seen.has(key)) continue;
+        seen.add(key);
+        const res = await fetch(
+            `https://api.github.com/repos/${owner}/${repo}/zipball`,
+            { headers: { "User-Agent": "najot-mcp" } },
+        );
+        if (!res.ok) {
+            out += `\n(GitHub repo ochilmadi: ${key} - ${res.status})`;
+            continue;
+        }
+        out += zipCode(Buffer.from(await res.arrayBuffer()), key);
+    }
+    return out;
 }
 
 async function allHomework(groupId) {
@@ -140,8 +193,9 @@ async function allHomework(groupId) {
         const data = await api(
             `/groups/${groupId}/homework?page=${page}&perPage=10&id=${groupId}`,
         );
-        all.push(...data.homework);
-        if (!data.homework.length || all.length >= data.total) return all;
+        const homework = data?.homework ?? [];
+        all.push(...homework);
+        if (!homework.length || all.length >= (data?.total ?? 0)) return all;
     }
 }
 
@@ -167,16 +221,17 @@ const handler = createMcpHandler(() => {
             for (const groupId of GROUP_IDS) {
                 for (const hw of await allHomework(groupId)) {
                     if (!hw.waitingHomeworkCount) continue;
-                    const { results } = await api(
-                        `/homework/${hw.id}/results?id=${hw.id}&status=1`,
-                    );
+                    const { results = [] } =
+                        (await api(
+                            `/homework/${hw.id}/results?id=${hw.id}&status=1`,
+                        )) ?? {};
                     for (const s of results) {
                         list.push({
                             groupId,
                             homeworkId: hw.id,
                             studentId: s.studentId,
-                            oquvchi: `${s.studentFirstName} ${s.studentLastName}`,
-                            mavzu: hw.lesson.name.trim(),
+                            oquvchi: `${s.studentFirstName ?? ""} ${s.studentLastName ?? ""}`.trim(),
+                            mavzu: hw.lesson?.name?.trim() ?? "",
                         });
                     }
                 }
@@ -198,22 +253,24 @@ const handler = createMcpHandler(() => {
             const data = await api(
                 `/homework/${homeworkId}/chats?homeworkId=${homeworkId}&studentId=${studentId}`,
             );
-            const chat = data.homeworkChats
-                .filter((c) => c.sender.id === studentId)
+            const chat = (data?.homeworkChats ?? [])
+                .filter((c) => c.sender?.id === studentId)
                 .at(-1);
             if (!chat) return reply("O'quvchi javobi topilmadi");
 
-            let task = `${data.lesson.name}\n${data.homeworkInfo.desc.replace(/<[^>]+>/g, " ")}`;
-            for (const a of data.homeworkInfo.attachments)
+            const lessonName = data.lesson?.name ?? "";
+            const desc = (data.homeworkInfo?.desc ?? "").replace(/<[^>]+>/g, " ");
+            let task = `${lessonName}\n${desc}`;
+            for (const a of data.homeworkInfo?.attachments ?? [])
                 task += await fileText(a);
 
             let code = "";
-            for (const a of chat.attachments) code += await fileText(a);
+            for (const a of chat.attachments ?? []) code += await fileText(a);
             code += await githubCode(chat.message);
 
             return reply(
                 `homeworkChatId: ${chat.id}\n\n=== TOPSHIRIQ ===\n${task}\n\n` +
-                    `=== O'QUVCHI XABARI ===\n${chat.message}\n\n=== KOD ===\n${code.slice(0, 100_000) || "(topilmadi)"}`,
+                    `=== O'QUVCHI XABARI ===\n${chat.message ?? ""}\n\n=== KOD ===\n${code.slice(0, 100_000) || "(topilmadi)"}`,
             );
         },
     );
@@ -247,8 +304,9 @@ const handler = createMcpHandler(() => {
 const mcp = toNodeHandler(handler);
 
 createServer((req, res) => {
-    if (req.url === `/mcp/${MCP_SECRET}`) return void mcp(req, res);
-    res.writeHead(req.url === "/" ? 200 : 404).end(
-        req.url === "/" ? "OK" : "Not found",
+    const { pathname } = new URL(req.url ?? "/", "http://localhost");
+    if (pathname === `/mcp/${MCP_SECRET}`) return void mcp(req, res);
+    res.writeHead(pathname === "/" ? 200 : 404).end(
+        pathname === "/" ? "OK" : "Not found",
     );
 }).listen(PORT, "0.0.0.0", () => console.log(`Server ${PORT}-portda`));
